@@ -15,7 +15,7 @@ from unittest import mock
 import keeper
 
 CLAUDE = """
-import json, os, sys, time
+import json, os, subprocess, sys, time
 
 def say(kind):
     print(json.dumps({"type": kind}), flush=True)
@@ -27,14 +27,20 @@ for line in sys.stdin:
             say("result")
         continue
     text = order["message"]["content"]
+    child = None
+    for flags in (subprocess.CREATE_BREAKAWAY_FROM_JOB, 0) if "child" in text else ():
+        try:
+            child = child or subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags).pid
+        except PermissionError:
+            pass
     with open("told.jsonl", "a") as file:
-        file.write(json.dumps({"text": text, "message": order["uuid"], "process": os.getpid(), "args": sys.argv[1:], "inherited": [key for key in os.environ if key.startswith("CLAUDE")]}) + "\\n")
+        file.write(json.dumps({"text": text, "message": order["uuid"], "process": os.getpid(), "child": child, "args": sys.argv[1:], "inherited": [key for key in os.environ if key.startswith("CLAUDE")]}) + "\\n")
     if text == "silent":
         continue
     say("assistant")
-    if text == "break":
+    if "break" in text:
         sys.exit("it broke")
-    if text == "deaf":
+    if "deaf" in text:
         time.sleep(60)
     if text != "long":
         say("result")
@@ -44,6 +50,10 @@ import pathlib, sys, keeper
 keeper.OWN, keeper.CLAUDE = pathlib.Path(sys.argv.pop(1)), (sys.executable, "-c", sys.argv.pop(1))
 keeper.main()
 """
+
+
+def runs(process):
+    return f'"{process}"' in subprocess.run(["tasklist", "/fi", f"pid eq {process}", "/fo", "csv", "/nh"], capture_output=True, encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW).stdout
 
 
 def until(true):
@@ -154,6 +164,20 @@ class Keeper(unittest.TestCase):
         until(lambda: len(self.told()) == 2)
         self.assertEqual((self.state(name)["running"], self.state(name)["failed"], len(self.ask("/sessions"))), (True, None, 1))
 
+    def test_a_session_ends_with_all_that_it_has_started(self):
+        name, broken = self.tell("deaf with a child")["id"], self.tell("break with a child")["id"]
+        deaf, other = sorted(until(lambda: (self.folder / "told.jsonl").exists() and len(told := self.told()) == 2 and told), key=lambda told: "break" in told["text"])
+        until(lambda: not runs(other["child"]))
+        self.assertTrue(runs(deaf["process"]) and runs(deaf["child"]))
+        self.assertIn("belongs to us", self.refused("/end", id=name, owner="them"))
+        self.assertEqual(self.ask("/end", id=name, owner="us"), {"ended": True})
+        until(lambda: not runs(deaf["process"]) and not runs(deaf["child"]))
+        self.assertEqual([one["id"] for one in self.ask("/sessions")], [broken])
+        self.assertIn("belongs to us", self.refused("/end", id=broken, owner="them"))
+        self.assertEqual([self.ask("/end", id=one, owner="us") for one in (broken, name)], [{"ended": False}] * 2)
+        self.assertEqual(self.ask("/sessions"), [])
+        self.assertTrue(self.tell("one", id=name)["started"])
+
     def test_each_owner_has_its_own_sessions(self):
         ours, theirs = self.tell("long")["id"], self.tell("long", owner="them")["id"]
         self.assertEqual([[one["id"] for one in self.ask(f"/sessions{asked}")] for asked in ("?owner=us", "?owner=them", "?owner=nobody", "")], [[ours], [theirs], [], [ours, theirs]])
@@ -182,13 +206,12 @@ class Keeper(unittest.TestCase):
             try:
                 address = again.stdout.readline().split()[-1]
                 token = (self.own / "token").read_text(encoding="utf-8")
-                code, answer = ask(address, "/tell", token=token, owner="us", folder=str(self.folder), model="opus", effort="high", text="deaf")
+                code, answer = ask(address, "/tell", token=token, owner="us", folder=str(self.folder), model="opus", effort="high", text="deaf with a child")
                 self.assertEqual((code, len(token)), (200, 43), answer)
                 [told] = until(lambda: (self.folder / "told.jsonl").exists() and self.told())
             finally:
                 again.kill()
-        found = subprocess.run(["tasklist", "/fi", f"pid eq {told['process']}", "/fo", "csv", "/nh"], capture_output=True, encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
-        self.assertNotIn(f'"{told["process"]}"', found.stdout)
+        until(lambda: not runs(told["process"]) and not runs(told["child"]))
 
     def test_two_keepers_do_not_share_a_port(self):
         with self.assertRaises(OSError):

@@ -21,22 +21,37 @@ OWN = pathlib.Path.home() / ".session-keeper"
 CONVERSATIONS = pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR") or pathlib.Path.home() / ".claude") / "projects"
 CLAUDE, OF_A_SESSION = ("claude",), ("CLAUDECODE", "CLAUDE_CODE_", "CLAUDE_EFFORT", "CLAUDE_PID")
 LONGEST = 2_000_000
-KILL_ON_JOB_CLOSE, BREAKAWAY_OK, EXTENDED_LIMITS, SIZE_OF_LIMITS = 0x2000, 0x800, 9, 144
+KILL_ON_JOB_CLOSE, EXTENDED_LIMITS, SIZE_OF_LIMITS = 0x2000, 9, 144
 sessions, starting = {}, threading.Lock()
+kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel.CreateJobObjectW.restype = ctypes.c_void_p
+kernel.SetInformationJobObject.argtypes = ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32
+kernel.AssignProcessToJobObject.argtypes = ctypes.c_void_p, ctypes.c_void_p
+kernel.CloseHandle.argtypes = (ctypes.c_void_p,)
 
 
 def stamp():
     return datetime.datetime.now(datetime.UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def job_of(process):
+    job, limits = kernel.CreateJobObjectW(None, None), struct.pack("<qqI", 0, 0, KILL_ON_JOB_CLOSE).ljust(SIZE_OF_LIMITS, b"\0")
+    if not kernel.SetInformationJobObject(job, EXTENDED_LIMITS, limits, len(limits)) or not kernel.AssignProcessToJobObject(job, int(process._handle)):
+        process.kill()
+        raise ctypes.WinError(ctypes.get_last_error())
+    return job
+
+
 class Session:
     def __init__(self, name, owner, folder, model, effort, parent, options):
         self.name, self.owner, self.folder, self.model, self.effort = name, owner, folder, model, effort
         self.busy, self.since, self.failed, self.last, self.writing = True, stamp(), None, "", threading.Lock()
+        self.ending = threading.Lock()
         begin = ["--resume", name] if any(CONVERSATIONS.glob(f"*/{name}.jsonl")) else [*(("--resume", parent, "--fork-session") if parent else ()), "--session-id", name]
         command = [*CLAUDE, "-p", *begin, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--model", model, "--effort", effort, *options]
         surroundings = {key: value for key, value in os.environ.items() if not key.startswith(OF_A_SESSION)}
         self.process = subprocess.Popen(command, cwd=folder, env=surroundings, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
+        self.job = job_of(self.process)
         print(stamp(), "started", name, "for", owner, "in", folder, flush=True)
         threading.Thread(target=self.listen, daemon=True).start()
 
@@ -53,6 +68,12 @@ class Session:
         if busy != self.busy:
             self.busy, self.since = busy, stamp()
 
+    def end_all(self):
+        with self.ending:
+            job, self.job = self.job, None
+            if job:
+                kernel.CloseHandle(job)
+
     def listen(self):
         for line in self.process.stdout:
             try:
@@ -63,6 +84,7 @@ class Session:
             if kind in ("assistant", "result"):
                 self.turn(kind == "assistant")
         code = self.process.wait()
+        self.end_all()
         self.process.stdout.close()
         with contextlib.suppress(OSError):
             self.process.stdin.close()
@@ -83,12 +105,16 @@ def permitted(folder):
     return folder
 
 
-def running(name, owner):
+def known(name, owner):
     session = sessions.get(name)
-    if session and session.process.poll() is None:
-        if session.owner != owner:
-            raise ValueError(f"{name} belongs to {session.owner}")
-        return session
+    if session and session.owner != owner:
+        raise ValueError(f"{name} belongs to {session.owner}")
+    return session
+
+
+def running(name, owner):
+    session = known(name, owner)
+    return session if session and session.process.poll() is None else None
 
 
 def tell(asked):
@@ -114,7 +140,17 @@ def interrupt(asked):
     return {"interrupted": bool(session)}
 
 
-ORDERS = {"/tell": tell, "/interrupt": interrupt}
+def end(asked):
+    session, there = known(asked["id"], asked["owner"]), running(asked["id"], asked["owner"])
+    if there:
+        there.end_all()
+        there.process.wait(20)
+    if session:
+        sessions.pop(session.name, None)
+    return {"ended": bool(there)}
+
+
+ORDERS = {"/tell": tell, "/interrupt": interrupt, "/end": end}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -145,7 +181,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(404, {"error": "no such thing"})
         try:
             found = ORDERS[self.path](json.loads(given))
-        except (KeyError, ValueError, AttributeError, TypeError, OSError) as failure:
+        except (KeyError, ValueError, AttributeError, TypeError, OSError, subprocess.SubprocessError) as failure:
             return self.answer(400, {"error": f"{type(failure).__name__}: {failure}"})
         self.answer(200, found)
 
@@ -180,17 +216,6 @@ def own_token():
     return token.read_text(encoding="utf-8").strip()
 
 
-def end_sessions_with_this_process():
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.CreateJobObjectW.restype = kernel.GetCurrentProcess.restype = ctypes.c_void_p
-    kernel.SetInformationJobObject.argtypes = ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32
-    kernel.AssignProcessToJobObject.argtypes = ctypes.c_void_p, ctypes.c_void_p
-    job = kernel.CreateJobObjectW(None, None)
-    limits = struct.pack("<qqI", 0, 0, KILL_ON_JOB_CLOSE | BREAKAWAY_OK).ljust(SIZE_OF_LIMITS, b"\0")
-    if not kernel.SetInformationJobObject(job, EXTENDED_LIMITS, limits, len(limits)) or not kernel.AssignProcessToJobObject(job, kernel.GetCurrentProcess()):
-        raise ctypes.WinError(ctypes.get_last_error())
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8791)
@@ -199,7 +224,6 @@ def main():
     if sys.stderr is None:
         sys.stdout = sys.stderr = open(OWN / "keeper.log", "a", encoding="utf-8", buffering=1)
     Handler.token = own_token()
-    end_sessions_with_this_process()
     server = Server(("127.0.0.1", options.port), Handler)
     print(stamp(), f"http://127.0.0.1:{server.server_port}", flush=True)
     server.serve_forever()

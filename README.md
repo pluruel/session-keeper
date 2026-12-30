@@ -12,6 +12,7 @@ A session is one `claude -p` process in a folder of yours. It stays there betwee
 | --- | --- | --- |
 | `POST /tell` | passes a message to a session, also in the middle of a turn. When it does not run, the keeper starts it first | `{"id", "message", "started"}` |
 | `POST /interrupt` | ends the turn of a session, and the subagents that it has started | `{"interrupted"}` |
+| `POST /end` | ends a session at once, whatever it does, and forgets it. Its conversation stays, and another `/tell` goes on with it | `{"ended"}` |
 | `GET /sessions` | says what the sessions do that were told something since the keeper started | a list |
 
 ```
@@ -21,6 +22,9 @@ POST /tell       {"owner": "my-bot", "folder": "C:/code/shop", "model": "opus", 
 
 POST /interrupt  {"owner": "my-bot", "id": "0b5c…"}
                  {"interrupted": true}
+
+POST /end        {"owner": "my-bot", "id": "0b5c…"}
+                 {"ended": true}
 
 GET /sessions?owner=my-bot
                  [{"id": "0b5c…", "owner": "my-bot", "folder": "C:\\code\\shop", "model": "opus", "effort": "high",
@@ -37,6 +41,8 @@ An order has everything that is needed to run it, so it can be sent again at any
 | `id` | the session, a UUID. Without it, a new one begins. A conversation that Claude Code has already goes on |
 | `parent` | begins a new session as a copy of this conversation |
 | `message` | the id, a UUID, under which Claude Code shall keep the message in its record of the conversation |
+
+When a session ends, by `/end`, by itself or with the keeper, everything ends with it that it has started.
 
 `running` says that the process is there, `working` that it is in a turn, and `since` when that began or ended. `failed` has the last thing that `claude` said when it ended with an error.
 
