@@ -23,8 +23,13 @@ def say(kind):
 for line in sys.stdin:
     order = json.loads(line)
     if order["type"] == "control_request":
-        if order["request"]["subtype"] == "interrupt":
+        asked = order["request"]
+        if asked["subtype"] == "interrupt":
             say("result")
+        if asked["subtype"] != "unheard":
+            answer = {"subtype": "error", "error": "not so"} if asked["subtype"] == "wrong" else {"subtype": "success", "response": {"seen": asked}}
+            print(json.dumps({"type": "control_response", "response": {"request_id": "of others"}}))
+            print(json.dumps({"type": "control_response", "response": answer | {"request_id": order["request_id"]}}), flush=True)
         continue
     text = order["message"]["content"]
     child = None
@@ -34,7 +39,7 @@ for line in sys.stdin:
         except PermissionError:
             pass
     with open("told.jsonl", "a") as file:
-        file.write(json.dumps({"text": text, "message": order["uuid"], "process": os.getpid(), "child": child, "args": sys.argv[1:], "inherited": [key for key in os.environ if key.startswith("CLAUDE")]}) + "\\n")
+        file.write(json.dumps({"text": text, "message": order["uuid"], "fields": {key: value for key, value in order.items() if key not in ("uuid", "message")}, "process": os.getpid(), "child": child, "args": sys.argv[1:], "inherited": [key for key in os.environ if key.startswith("CLAUDE")]}) + "\\n")
     if text == "silent":
         continue
     say("assistant")
@@ -139,6 +144,23 @@ class Keeper(unittest.TestCase):
         self.tell("silent", id=name)
         self.assertTrue(self.state(name)["working"])
 
+    def test_what_is_passed_on_as_it_is(self):
+        name = self.tell("one", fields={"priority": "now", "origin": {"kind": "human"}, "type": "other", "uuid": "other", "message": "other"})["id"]
+        until(lambda: (self.folder / "told.jsonl").exists())
+        [told] = self.told()
+        self.assertEqual((told["text"], told["fields"]), ("one", {"priority": "now", "origin": {"kind": "human"}, "type": "user"}))
+        request = {"subtype": "apply_flag_settings", "settings": {"effortLevel": "high"}}
+        self.assertEqual(self.ask("/control", id=name, owner="us", request=request), {"running": True, "answer": {"seen": request}})
+        self.assertIn("not so", self.refused("/control", id=name, owner="us", request={"subtype": "wrong"}))
+        with mock.patch.object(keeper, "ANSWERED_WITHIN", 0.2):
+            self.assertIn("has not answered", self.refused("/control", id=name, owner="us", request={"subtype": "unheard"}))
+        self.assertEqual(keeper.sessions[name].asked, {})
+        for wrong in ({}, "interrupt", None):
+            self.assertIn("subtype", self.refused("/control", id=name, owner="us", request=wrong))
+        self.assertIn("belongs to us", self.refused("/control", id=name, owner="them", request=request))
+        self.ask("/end", id=name, owner="us")
+        self.assertEqual(self.ask("/control", id=name, owner="us", request=request), {"running": False, "answer": None})
+
     def test_how_claude_is_started(self):
         parent, ours, known, seen = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4()), self.folder / "told.jsonl"
         (self.own / "conversations" / "C--shop").mkdir(parents=True)
@@ -187,7 +209,7 @@ class Keeper(unittest.TestCase):
 
     def test_what_is_refused(self):
         usual = {"owner": "us", "folder": str(self.folder), "model": "opus", "effort": "high", "text": "one"}
-        for wrong, why in (({"folder": str(self.own)}, "nor below"), ({"folder": str(self.own / "no")}, "FileNotFoundError"), ({"text": " "}, "an order needs"), ({"owner": ""}, "an order needs"), ({"model": "--debug"}, "an order needs"), ({"effort": ""}, "an order needs"), ({"options": "--debug"}, "an order needs"), ({"options": [1]}, "an order needs"), ({"parent": "--debug"}, "UUID"), ({"id": "one"}, "UUID"), ({"message": "one"}, "UUID")):
+        for wrong, why in (({"folder": str(self.own)}, "nor below"), ({"folder": str(self.own / "no")}, "FileNotFoundError"), ({"text": " "}, "an order needs"), ({"owner": ""}, "an order needs"), ({"model": "--debug"}, "an order needs"), ({"effort": ""}, "an order needs"), ({"options": "--debug"}, "an order needs"), ({"options": [1]}, "an order needs"), ({"fields": []}, "an order needs"), ({"parent": "--debug"}, "UUID"), ({"id": "one"}, "UUID"), ({"message": "one"}, "UUID")):
             with self.subTest(wrong=wrong):
                 self.assertIn(why, self.refused("/tell", **usual | wrong))
         (self.own / "folders.txt").unlink()

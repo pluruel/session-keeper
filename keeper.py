@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 import pathlib
+import queue
 import re
 import secrets
 import socket
@@ -20,7 +21,7 @@ import uuid
 OWN = pathlib.Path.home() / ".session-keeper"
 CONVERSATIONS = pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR") or pathlib.Path.home() / ".claude") / "projects"
 CLAUDE, OF_A_SESSION = ("claude",), ("CLAUDECODE", "CLAUDE_CODE_", "CLAUDE_EFFORT", "CLAUDE_PID")
-LONGEST = 2_000_000
+LONGEST, ANSWERED_WITHIN = 2_000_000, 20
 KILL_ON_JOB_CLOSE, EXTENDED_LIMITS, SIZE_OF_LIMITS = 0x2000, 9, 144
 sessions, starting = {}, threading.Lock()
 kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -46,7 +47,7 @@ class Session:
     def __init__(self, name, owner, folder, model, effort, parent, options):
         self.name, self.owner, self.folder, self.model, self.effort = name, owner, folder, model, effort
         self.busy, self.since, self.failed, self.last, self.writing = True, stamp(), None, "", threading.Lock()
-        self.ending = threading.Lock()
+        self.ending, self.asked = threading.Lock(), {}
         begin = ["--resume", name] if any(CONVERSATIONS.glob(f"*/{name}.jsonl")) else [*(("--resume", parent, "--fork-session") if parent else ()), "--session-id", name]
         command = [*CLAUDE, "-p", *begin, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--model", model, "--effort", effort, *options]
         surroundings = {key: value for key, value in os.environ.items() if not key.startswith(OF_A_SESSION)}
@@ -60,9 +61,23 @@ class Session:
             self.process.stdin.write(json.dumps(order) + "\n")
             self.process.stdin.flush()
 
-    def tell(self, text, message):
+    def tell(self, text, message, fields):
         self.turn(True)
-        self.write({"type": "user", "uuid": message, "message": {"role": "user", "content": text}})
+        self.write({**fields, "type": "user", "uuid": message, "message": {"role": "user", "content": text}})
+
+    def control(self, request):
+        name = str(uuid.uuid4())
+        answer = self.asked[name] = queue.SimpleQueue()
+        try:
+            self.write({"type": "control_request", "request_id": name, "request": request})
+            found = answer.get(timeout=ANSWERED_WITHIN)
+        except queue.Empty:
+            raise ValueError(f"claude has not answered within {ANSWERED_WITHIN} seconds")
+        finally:
+            self.asked.pop(name, None)
+        if found.get("subtype") != "success":
+            raise ValueError(found.get("error") or "claude refuses")
+        return found.get("response") or {}
 
     def turn(self, busy):
         if busy != self.busy:
@@ -77,12 +92,15 @@ class Session:
     def listen(self):
         for line in self.process.stdout:
             try:
-                kind = json.loads(line).get("type")
+                entry = json.loads(line)
+                kind = entry.get("type")
             except (ValueError, AttributeError):
                 self.last = line.strip() or self.last
                 continue
             if kind in ("assistant", "result"):
                 self.turn(kind == "assistant")
+            elif kind == "control_response" and (waiting := self.asked.get(entry["response"].get("request_id"))):
+                waiting.put(entry["response"])
         code = self.process.wait()
         self.end_all()
         self.process.stdout.close()
@@ -122,22 +140,27 @@ def tell(asked):
     message = str(uuid.UUID(asked["message"]) if asked.get("message") else uuid.uuid4())
     parent = str(uuid.UUID(asked["parent"])) if asked.get("parent") else None
     owner, text, folder, model, effort, options = asked["owner"].strip(), asked["text"], permitted(asked["folder"]), asked["model"], asked["effort"], asked.get("options", [])
-    if not owner or not text.strip() or not all(re.fullmatch(r"\w[\w.\[\]-]*", word) for word in (model, effort)) or not isinstance(options, list) or not all(isinstance(option, str) for option in options):
-        raise ValueError("an order needs an owner, a text, a model, an effort, and options as a list of texts, if any")
+    fields = asked.get("fields", {})
+    if not owner or not text.strip() or not all(re.fullmatch(r"\w[\w.\[\]-]*", word) for word in (model, effort)) or not isinstance(options, list) or not all(isinstance(option, str) for option in options) or not isinstance(fields, dict):
+        raise ValueError("an order needs an owner, a text, a model, an effort, and if any, options as a list of texts and fields as an object")
     with starting:
         session = running(name, owner)
         started = not session
         if started:
             session = sessions[name] = Session(name, owner, folder, model, effort, parent, options)
-    session.tell(text, message)
+    session.tell(text, message, fields)
     return {"id": name, "message": message, "started": started}
 
 
+def control(asked):
+    session, request = running(asked["id"], asked["owner"]), asked["request"]
+    if not isinstance(request, dict) or not isinstance(request.get("subtype"), str):
+        raise ValueError("a request needs a subtype")
+    return {"running": bool(session), "answer": session.control(request) if session else None}
+
+
 def interrupt(asked):
-    session = running(asked["id"], asked["owner"])
-    if session:
-        session.write({"type": "control_request", "request_id": str(uuid.uuid4()), "request": {"subtype": "interrupt"}})
-    return {"interrupted": bool(session)}
+    return {"interrupted": control(asked | {"request": {"subtype": "interrupt"}})["running"]}
 
 
 def end(asked):
@@ -150,7 +173,7 @@ def end(asked):
     return {"ended": bool(there)}
 
 
-ORDERS = {"/tell": tell, "/interrupt": interrupt, "/end": end}
+ORDERS = {"/tell": tell, "/control": control, "/interrupt": interrupt, "/end": end}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
