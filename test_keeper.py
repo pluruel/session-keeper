@@ -57,7 +57,8 @@ def runs(process):
 
 
 def until(true):
-    for _ in range(400):
+    end = time.monotonic() + 10
+    while time.monotonic() < end:
         if found := true():
             return found
         time.sleep(0.025)
